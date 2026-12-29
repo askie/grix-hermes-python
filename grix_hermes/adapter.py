@@ -234,6 +234,7 @@ _CURRENT_REPLY_SESSION_KEY: ContextVar[Optional[str]] = ContextVar(
 _ROUTE_SESSION_KEY_PREFIX = "agent:"
 _EVENT_DEDUP_WINDOW_SECONDS = 300
 _EVENT_DEDUP_MAX_SIZE = 1000
+_SHARED_RUNTIME_IDLE_POLL_SECONDS = 0.05
 
 # agent 共享：adapter 是单进程多 WS，主连接和每个被共享者各一条连接，但 adapter 实例
 # 只有一个。下面这些 per-chat / per-event 状态字典如果不按 owner 隔离，跨 owner 会串
@@ -5765,6 +5766,12 @@ class GrixAdapter(BasePlatformAdapter):
             reply_to_message_id=message.reply_to_message_id,
         )
 
+        # 上面有 await，自驱轮次可能又占了会话；从这里到 handle_message 安装
+        # 会话锁之间不再让出，保证本条由带收口钩子的正常轮次执行。
+        owns_input = getattr(self, "_shared_runtime_owns_input", None)
+        if callable(owns_input) and owns_input(event):
+            await self._wait_shared_runtime_idle(session_key)
+
         # 登记待收口事件：真正的 event_result 由 on_processing_complete 在
         # 后台任务结束时按真实结果发出（对齐 connector 的回合收口语义）。
         # 注意 handle_message 是"派后台任务/入队后立即返回"的，不能在它返回后
@@ -6470,10 +6477,34 @@ class GrixAdapter(BasePlatformAdapter):
             return
         coro = self._deliver_queued_event(item)
         bucket = getattr(self, "_sync_deliver_bucket", None)
-        if bucket is not None:
+        # shared runtime 下投递要等本会话空闲（见 _wait_shared_runtime_idle），
+        # 而收口方正处于占着会话的 on_processing_complete 里：同步 await 会互等，
+        # 必须走后台任务。
+        if bucket is not None and not self._uses_shared_runtime():
             bucket.append(coro)
             return
         self._track_background_task(loop.create_task(coro))
+
+    def _uses_shared_runtime(self) -> bool:
+        """网关是否用 session authority 的持久 FIFO 接管忙时消息（新版 hermes）。"""
+        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        return getattr(runner, "session_authority", None) is not None
+
+    async def _wait_shared_runtime_idle(self, session_key: str) -> None:
+        """shared runtime 下等会话空闲再投递。
+
+        会话忙时投递的消息会进持久 FIFO，而 FIFO 执行的轮次不触发
+        on_processing_start / on_processing_complete：事件无人收口，
+        EventQueue 的 running 槽一直被占，后续消息要卡到 run_timeout。
+        返回后调用方必须直接 handle_message，中间不能再让出事件循环。
+        """
+        while session_key in self._active_sessions:
+            try:
+                if self._session_task_is_stale(session_key):
+                    return  # handle_message 入口会自愈僵死锁
+            except Exception:
+                logger.debug("[%s] stale check failed", self.name, exc_info=True)
+            await asyncio.sleep(_SHARED_RUNTIME_IDLE_POLL_SECONDS)
 
     async def _deliver_queued_event(self, item: QueueItem) -> None:
         """投递一条队列事件：还原来源连接上下文后走正常派发链路。
@@ -6483,6 +6514,10 @@ class GrixAdapter(BasePlatformAdapter):
         保证回执/状态都从同一条连接发出。
         """
         message, source, session_key = item.payload
+        if self._uses_shared_runtime():
+            await self._wait_shared_runtime_idle(session_key)
+            # 等待期间排队编辑可能已替换 payload，重新取一次。
+            message, source, session_key = item.payload
         # 竞态守卫：投递任务被调度后、真正运行前，事件可能已被取消/收口
         # （event_cancel / 撤回抢在投递前到达，槽位已释放）。此时放弃投递，
         # 避免把一条已上报 canceled 的消息交给 agent 执行。
