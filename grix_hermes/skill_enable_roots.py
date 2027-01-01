@@ -19,9 +19,9 @@ def resolve_enable_roots(*, home: Optional[Path] = None, cwd: Optional[str] = No
     - global: ``{home}/.hermes/skills``
     - project: ``{cwd}/.hermes/skills``（无 cwd 时 unavailable，禁止 os.getcwd 兜底）
     """
-    home_path = home or Path.home()
+    from .skill_paths import resolve_hermes_enable_global
     trimmed = (cwd or "").strip()
     return EnableRoots(
-        global_root=home_path / ".hermes" / "skills",
+        global_root=resolve_hermes_enable_global(home=home),
         project_root=(Path(trimmed).expanduser() / ".hermes" / "skills") if trimmed else None,
     )

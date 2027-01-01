@@ -23,10 +23,22 @@ MANIFEST_FILE = ".grix-sync.json"
 OWNER_MANIFEST_GLOB = ".grix-sync*.json"
 
 
-def safe_segment(value: object) -> bool:
+def valid_path_segment(value: object) -> bool:
     return (isinstance(value, str) and bool(value) and value.strip() == value
             and not value.startswith(".") and ".." not in value
             and not re.search(r"[/\\\x00-\x1f\x7f]", value))
+
+
+# Keep cache and manifest keys compatible with the Node connector.
+_RESERVED = frozenset({
+    "constructor", "toString", "toLocaleString", "valueOf", "hasOwnProperty",
+    "isPrototypeOf", "propertyIsEnumerable", "__proto__", "__defineGetter__",
+    "__defineSetter__", "__lookupGetter__", "__lookupSetter__",
+})
+
+
+def safe_segment(value: object) -> bool:
+    return valid_path_segment(value) and value not in _RESERVED
 
 
 def owner_library(owner_id: object, root: Optional[Path] = None) -> Path:
@@ -81,7 +93,16 @@ def resolve_library_skills_dir() -> Path:
 
 def resolve_hermes_enable_global(*, home: Optional[Path] = None) -> Path:
     """Hermes 全局启用主根（scan_hermes_skills 用户级目录）。"""
-    return (home or Path.home()) / ".hermes" / "skills"
+    if home is not None:
+        return home / ".hermes" / "skills"
+    override = os.environ.get("HERMES_HOME", "").strip()
+    if override:
+        return Path(override).expanduser() / "skills"
+    try:
+        from hermes_constants import get_hermes_home
+        return Path(get_hermes_home()) / "skills"
+    except ImportError:
+        return Path.home() / ".hermes" / "skills"
 
 
 def migrate_legacy_hermes_library(

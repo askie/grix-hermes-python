@@ -175,6 +175,14 @@ cache contains the synced SKILL.md text and its manifest. Enabling a skill
 links it into the Hermes discovery directory. Native processes running as
 the same OS user can still read shared discovery directories.
 
+New cache directories include the skill ID and a digest of its name.
+Re-enable a recreated skill explicitly. The global discovery root follows
+the active Hermes profile, including `HERMES_HOME`. This plugin exposes no
+project activation or local deletion action. Refresh the skill sheet before
+uploading, enabling or disabling a skill. These actions require the primary
+connection and the current session revision. Upgrade the backend, connector,
+plugin and app together to enable writes.
+
 Keep the previous library intact. Re-enable a verified, unchanged legacy
 link to switch to the new account copy. If ownership is unclear or files
 were edited or added locally, review them first. Do not delete the old

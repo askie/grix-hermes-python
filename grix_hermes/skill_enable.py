@@ -103,12 +103,25 @@ def _is_linked_to_source(target_path: Path, source_dir: Path) -> bool:
         return False
 
 
+def _retired(target: Path, lib: Path, name: str) -> bool:
+    import hashlib
+    import re
+    try:
+        path = Path(os.path.abspath(target.parent / target.readlink()))
+        return (lib.parent.name == ".owners" and path.parent == lib.absolute()
+                and not path.exists() and not path.is_symlink()
+                and (path.name == name or bool(re.fullmatch(
+                    r"skill-[0-9]+-" + hashlib.sha256(name.encode()).hexdigest()[:16], path.name))))
+    except OSError:
+        return False
+
+
 def _legacy_link(target: Path, source: Path, name: str) -> bool:
     owner = source.parent.name
     if source.parent.parent.name != ".owners" or not owner.isdigit():
         return False
     root = source.parent.parent.parent
-    old = root / source.name
+    old = root / name
     if not _is_linked_to_source(target, old) or old.is_symlink():
         return False
     for path in (root / ".grix-sync.json", root / f".grix-sync-{owner}.json"):
@@ -182,7 +195,7 @@ def _load_source(
 
 
 def _resolve_target_root(
-    *, scope: EnableScopeName, home: Path, cwd: Optional[str]
+    *, scope: EnableScopeName, home: Optional[Path], cwd: Optional[str]
 ) -> Path:
     roots = resolve_enable_roots(home=home, cwd=cwd)
     target = roots.global_root if scope == "global" else roots.project_root
@@ -216,7 +229,7 @@ async def enable_skill(
         raise SkillEnableError(f"invalid scope: {scope}", "INVALID_SCOPE")
     scope_name: EnableScopeName = scope  # type: ignore[assignment]
     lib_dir = skills_dir or resolve_library_skills_dir()
-    home_path = home or Path.home()
+    home_path = home
 
     async with _lock_for(scope_name, name):
         manifest = _read_manifest(lib_dir)
@@ -272,7 +285,8 @@ async def enable_skill(
                     "NEEDS_FORCE",
                 )
 
-        if status == "broken" and not _is_linked_to_source(target_path, source_dir) and force != "replace_link":
+        if (status == "broken" and not _is_linked_to_source(target_path, source_dir)
+                and not _retired(target_path, source_dir.parent, name) and force != "replace_link"):
             raise SkillEnableError("Unrelated broken link", "NEEDS_FORCE")
         if status == "none":
             _create_skill_link(source_dir, target_path)
@@ -318,7 +332,7 @@ async def disable_skill(
     if scope not in ("global", "project"):
         raise SkillEnableError(f"invalid scope: {scope}", "INVALID_SCOPE")
     scope_name: EnableScopeName = scope  # type: ignore[assignment]
-    home_path = home or Path.home()
+    home_path = home
 
     async with _lock_for(scope_name, name):
         target_root = _resolve_target_root(scope=scope_name, home=home_path, cwd=cwd)
@@ -337,7 +351,7 @@ async def disable_skill(
             )
         lib = skills_dir or resolve_library_skills_dir()
         entry = _read_manifest(lib).get(name)
-        if not entry or not _is_linked_to_source(target_path, lib / entry["dir"]):
+        if (not entry or not _is_linked_to_source(target_path, lib / entry["dir"])) and not _retired(target_path, lib, name):
             raise SkillEnableError("Not a link to this library skill", "NOT_MANAGED")
         _remove_skill_link(target_path)
         return {

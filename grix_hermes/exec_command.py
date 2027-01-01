@@ -167,7 +167,8 @@ def scan_hermes_skills(*, owner_dir: Optional[Path] = None) -> List[SkillEntry]:
     results.extend(_scan_skill_dir(package_dir, "plugin", managed=True))
 
     # User-level ~/.hermes/skills/：用户/agent 自建，可一键上传。
-    home_skills = Path.home() / ".hermes" / "skills"
+    from .skill_paths import resolve_hermes_enable_global
+    home_skills = resolve_hermes_enable_global()
     results.extend(_scan_skill_dir(home_skills, "global", managed=False))
 
     from .skill_paths import resolve_library_skills_dir, safe_root
@@ -184,8 +185,8 @@ def scan_hermes_skills(*, owner_dir: Optional[Path] = None) -> List[SkillEntry]:
     return _dedupe_skills(visible)
 
 
-def handle_skills_command() -> str:
-    skills = scan_hermes_skills()
+def handle_skills_command(*, owner_dir: Optional[Path] = None) -> str:
+    skills = scan_hermes_skills(owner_dir=owner_dir)
     if not skills:
         return "No skills found."
     lines = []

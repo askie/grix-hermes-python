@@ -169,3 +169,30 @@ def test_skill_refresh_scan_error_acks_failed():
     assert kwargs["status"] == STATUS_FAILED
     assert kwargs["error_code"] == "SKILL_REFRESH_FAILED"
     assert "scan boom" in kwargs["error_message"]
+
+
+def test_snapshot_binds_primary_session_and_does_not_offer_delete(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRIX_CONNECTOR_HOME", str(tmp_path / "lib"))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+    adapter = _adapter()
+    adapter._client.owner_id = "42"
+    with _packet_ctx(adapter):
+        snapshot = adapter._session_skill_snapshot("a")
+        assert "skill_delete" not in snapshot["skill_actions"]
+        assert "skill_upload" in snapshot["skill_actions"]
+        assert snapshot["skill_revision"] != adapter._session_skill_snapshot("b")["skill_revision"]
+        payload = {"action_id": "stale", "action_type": "skill_upload",
+                   "params": {"session_id": "b", "skill_revision": snapshot["skill_revision"]}}
+        asyncio.run(adapter._handle_local_action_packet(payload))
+        assert adapter._client.send_local_action_result.await_args.kwargs["error_code"] == "SKILL_SNAPSHOT_CHANGED"
+
+    guest = SimpleNamespace(send_local_action_result=AsyncMock())
+    token = _CURRENT_CLIENT_CTX.set(guest)
+    try:
+        asyncio.run(adapter._handle_local_action_packet({
+            "action_id": "shared", "action_type": LOCAL_ACTION_SKILL_REFRESH,
+            "params": {"session_id": "b"}}))
+        assert guest.send_local_action_result.await_args.kwargs["result"] == {"session_id": "b"}
+        adapter._report_skills.assert_not_awaited()
+    finally:
+        _CURRENT_CLIENT_CTX.reset(token)

@@ -1985,6 +1985,25 @@ class GrixAdapter(BasePlatformAdapter):
         from .skill_paths import owner_library
         return owner_library(getattr(self._client, "owner_id", None))
 
+    def _session_skill_snapshot(self, session_id: str) -> dict:
+        import hashlib
+        from .exec_command import scan_hermes_skills
+        from .library_skills import list_library_skills
+        from .skill_sync_state import annotate_sync_states
+
+        if self._active_client() is not self._client or not getattr(self._client, "owner_id", None):
+            return {"session_id": session_id}
+        directory = self._skill_library()
+        entries = scan_hermes_skills(owner_dir=directory)
+        view = {"session_id": session_id, "skills": annotate_sync_states(entries, directory),
+                "library_skills": list_library_skills(skills_dir=directory),
+                "skill_actions": ["skill_enable", "skill_disable", "skill_upload"]}
+        files = [(str(e.file_path), str(e.file_path.resolve()), hashlib.sha256(e.file_path.read_bytes()).hexdigest())
+                 for e in entries if not e.managed and e.file_path]
+        raw = json.dumps([str(directory), view, files], sort_keys=True)
+        view["skill_revision"] = hashlib.sha256(raw.encode()).hexdigest()
+        return view
+
     async def _report_skills(
         self,
         *,
@@ -4014,6 +4033,20 @@ class GrixAdapter(BasePlatformAdapter):
             await self._handle_get_rate_limits(action)
             return
 
+        if action.action_type in {LOCAL_ACTION_SKILL_UPLOAD, LOCAL_ACTION_SKILL_ENABLE, LOCAL_ACTION_SKILL_DISABLE}:
+            params = action.params or {}
+            session = str(params.get("session_id") or "").strip()
+            revision = params.get("skill_revision")
+            try:
+                valid = session and revision and self._session_skill_snapshot(session).get("skill_revision") == revision
+            except (ValueError, OSError):
+                valid = False
+            if not valid:
+                await self._active_client().send_local_action_result(
+                    action_id=action.action_id, status=STATUS_FAILED, error_code="SKILL_SNAPSHOT_CHANGED",
+                    error_message="Refresh skills before making changes.")
+                return
+
         if action.action_type == LOCAL_ACTION_SKILL_UPLOAD:
             await self._handle_skill_upload(action)
             return
@@ -5234,6 +5267,10 @@ class GrixAdapter(BasePlatformAdapter):
         params = action.params or {}
         session_id = str(params.get("session_id") or "").strip()
         try:
+            if self._active_client() is not self._client:
+                await self._active_client().send_local_action_result(
+                    action_id=action.action_id, status=STATUS_OK, result={"session_id": session_id})
+                return
             pushed = await self._report_skills(force=True, raise_on_error=True)
             if not pushed:
                 # 未推出 agent_skills_update（空集/无连接）：如实回 failed，不能让
@@ -5253,7 +5290,7 @@ class GrixAdapter(BasePlatformAdapter):
             await self._active_client().send_local_action_result(
                 action_id=action.action_id,
                 status=STATUS_OK,
-                result={"session_id": session_id} if session_id else None,
+                result=self._session_skill_snapshot(session_id) if session_id else None,
             )
         except Exception as exc:
             logger.warning("[%s] skill_refresh failed: %s", self.name, exc)
@@ -5580,7 +5617,8 @@ class GrixAdapter(BasePlatformAdapter):
                         )
                     result_text = "Session stopped." if was_active else "No active session to stop."
                 elif subcommand == "skills":
-                    result_text = handle_skills_command()
+                    primary = self._active_client() is self._client and getattr(self._client, "owner_id", None)
+                    result_text = handle_skills_command(owner_dir=self._skill_library() if primary else None)
                 else:
                     result_text = f"Unknown exec command: {subcommand}\nSupported: skills, stop"
 

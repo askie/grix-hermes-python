@@ -527,12 +527,14 @@ def test_cross_owner_manifests_isolated_no_mutual_delete():
         b = tmp / ".owners" / "2"
         assert read_manifest(a)["skills"]["shared"]["owner_id"] == "1"
         assert read_manifest(b)["skills"]["shared"]["owner_id"] == "2"
-        assert (a / "shared" / "SKILL.md").read_text() == "from-a"
-        assert (b / "shared" / "SKILL.md").read_text() == "from-b"
+        path_a = a / read_manifest(a)["skills"]["shared"]["dir"]
+        assert (path_a / "SKILL.md").read_text() == "from-a"
+        path_b = b / read_manifest(b)["skills"]["shared"]["dir"]
+        assert (path_b / "SKILL.md").read_text() == "from-b"
         sa._fetch_json = make_fetch([], {})
         asyncio.run(sa.sync_once())
-        assert not (a / "shared").exists()
-        assert (b / "shared" / "SKILL.md").read_text() == "from-b"
+        assert not path_a.exists()
+        assert (path_b / "SKILL.md").read_text() == "from-b"
 
 
 def test_owner_does_not_adopt_or_delete_legacy_files(tmp_path):
@@ -603,3 +605,11 @@ def test_download_must_match_digest_and_preserve_untracked_copy(tmp_path):
     file.write_text("mine")
     asyncio.run(new_syncer(tmp_path, make_fetch([item], {"1": "remote"})).sync_once())
     assert file.read_text() == "mine"
+
+
+def test_collisions_and_reserved_names_do_not_block_unrelated_skills(tmp_path):
+    items = [{"id": str(i), "name": name, "version": "1", "digest": sha("remote")}
+             for i, name in enumerate(["demo", "constructor", "Review", "review"], 1)]
+    fetch = make_fetch(items, {item["id"]: "remote" for item in items})
+    asyncio.run(new_syncer(tmp_path, fetch).sync_once())
+    assert [p.parent.name for p in tmp_path.glob("*/SKILL.md")] == ["demo"]

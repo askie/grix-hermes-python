@@ -16,15 +16,15 @@ def _read_manifest(skills_dir: Path) -> Dict[str, dict]:
     return read_merged_manifest_skills(skills_dir)
 
 
-def _read_description(skills_dir: Path, dir_name: str) -> str:
+def _read_header(skills_dir: Path, dir_name: str) -> dict:
     try:
         file = skills_dir / dir_name / "SKILL.md"
         if file.parent.is_symlink() or file.is_symlink() or not file.is_file():
-            return ""
+            return {}
         content = file.read_text(encoding="utf-8")
-        return str(_parse_skill_frontmatter(content).get("description") or "")
+        return _parse_skill_frontmatter(content)
     except Exception:
-        return ""
+        return {}
 
 
 def list_library_skills(
@@ -35,8 +35,7 @@ def list_library_skills(
 ) -> List[Dict[str, Any]]:
     """组装上报用的 library_skills（含 global/project enable_scopes）。"""
     lib_dir = skills_dir or resolve_library_skills_dir()
-    home_path = home or Path.home()
-    roots = resolve_enable_roots(home=home_path, cwd=cwd)
+    roots = resolve_enable_roots(home=home, cwd=cwd)
     manifest = _read_manifest(lib_dir)
     out: List[Dict[str, Any]] = []
 
@@ -46,9 +45,10 @@ def list_library_skills(
         system = is_system_skill_entry(entry)
         digest = str(entry.get("digest") or "")
         dir_name = str(entry.get("dir") or "")
+        header = _read_header(lib_dir, dir_name)
         item: Dict[str, Any] = {
             "name": name,
-            "description": _read_description(lib_dir, dir_name),
+            "description": str(header.get("description") or ""),
             "digest": digest,
             "dir": dir_name,
             "system": system,
@@ -69,6 +69,10 @@ def list_library_skills(
                 ),
             },
         }
+        if header.get("name") != name:
+            for scope, state in item["enable_scopes"].items():
+                if state not in ("link", "unavailable"):
+                    item["enable_scopes"][scope] = "blocked"
         owner_id = entry.get("owner_id")
         if owner_id is not None and str(owner_id) != "":
             item["owner_id"] = str(owner_id)

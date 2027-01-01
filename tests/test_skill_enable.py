@@ -308,3 +308,18 @@ def test_reenable_verified_legacy_link_preserves_legacy_copy(tmp_path):
     asyncio.run(enable_skill(name="demo", scope="global", home=tmp_path, skills_dir=owned))
     assert slot.resolve() == (owned / "demo").resolve()
     assert (lib / "demo" / "SKILL.md").read_text() == _fm("demo")
+
+
+def test_profile_scans_and_exec_use_same_owner(tmp_path, monkeypatch):
+    from grix_hermes.exec_command import handle_skills_command
+    root = tmp_path / "grix"
+    profile = tmp_path / "custom"
+    monkeypatch.setenv("GRIX_CONNECTOR_HOME", str(root))
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    lib = root / "skills" / ".owners" / "42"
+    _write_lib(lib, "demo", owner_id="42")
+    asyncio.run(enable_skill(name="demo", scope="global", skills_dir=lib))
+    assert (profile / "skills" / "demo").is_symlink()
+    assert "demo [global]" in handle_skills_command(owner_dir=lib)
+    assert "demo [global]" not in handle_skills_command()
+    assert list_library_skills(skills_dir=lib)[0]["enable_scopes"]["global"] == "link"

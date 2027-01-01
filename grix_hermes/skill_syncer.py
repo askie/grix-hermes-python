@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import unicodedata
+from collections import Counter
 import json
 import logging
 import os
@@ -25,7 +27,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from .skill_paths import MANIFEST_FILE, owner_library, resolve_library_skills_dir, safe_segment, safe_root
+from .skill_paths import MANIFEST_FILE, owner_library, resolve_library_skills_dir, safe_segment, safe_root, valid_path_segment
 from .upgrade_checker import ws_to_http
 
 logger = logging.getLogger(__name__)
@@ -97,6 +99,10 @@ def _digest(path: Path) -> Optional[str]:
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         return None
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _identity_dir(name: str, skill_id: str) -> str:
+    return "skill-" + str(skill_id) + "-" + hashlib.sha256(name.encode()).hexdigest()[:16]
 
 
 class SkillSyncer:
@@ -198,10 +204,16 @@ class SkillSyncer:
                 return
             skills = manifest["skills"]
             before = dict(skills)
+            def key(name):
+                return unicodedata.normalize("NFC", name).lower()
+
+            counts = Counter(key(item["name"]) for item in remote)
+            usable = [item for item in remote if counts[key(item["name"])] == 1
+                      and safe_segment(item["name"])]
             downloads = {}
-            for item in remote:
+            for item in usable:
                 local = skills.get(item["name"])
-                if local and local["digest"] == item["digest"] and (root / local["dir"] / "SKILL.md").is_file():
+                if local and local.get("id") == item["id"] and local["digest"] == item["digest"] and (root / local["dir"] / "SKILL.md").is_file():
                     continue
                 content = await self._fetch_content(endpoint, api_key, item["id"])
                 if stale():
@@ -210,11 +222,27 @@ class SkillSyncer:
                     downloads[item["name"]] = content
             if not safe_root(root) or manifest != self._read_manifest():
                 return
+            remote_ids = {s["name"]: s["id"] for s in remote}
+            for name in list(skills):
+                if name in remote_ids and (root.parent.name != ".owners" or name not in downloads
+                                           or remote_ids[name] == skills[name].get("id")):
+                    continue
+                entry = skills[name]
+                path = root / entry["dir"]
+                file = path / "SKILL.md"
+                if (entry["dir"] in (safe_dir_name(name), _identity_dir(name, entry.get("id")))
+                        and not self._dir_shared_by_others(manifest, name, entry["dir"])
+                        and _digest(file) == entry["digest"] and list(path.iterdir()) == [file]):
+                    file.unlink()
+                    path.rmdir()
+                del skills[name]
             repaired = False
-            for item in remote:
+            for item in usable:
                 name = item["name"]
                 local = skills.get(name)
                 folder = safe_dir_name(name)
+                if root.parent.name == ".owners" and (not local or local["dir"] != folder):
+                    folder = _identity_dir(name, item["id"])
                 if not folder or (local and local["dir"] != folder):
                     continue
                 path = root / folder
@@ -244,17 +272,6 @@ class SkillSyncer:
 
             if stale() or not safe_root(root):
                 return
-            remote_names = {s["name"] for s in remote}
-            for name in set(skills) - remote_names:
-                entry = skills[name]
-                path = root / entry["dir"]
-                file = path / "SKILL.md"
-                if (entry["dir"] == safe_dir_name(name)
-                        and not self._dir_shared_by_others(manifest, name, entry["dir"])
-                        and _digest(file) == entry["digest"] and list(path.iterdir()) == [file]):
-                    file.unlink()
-                    path.rmdir()
-                del skills[name]
             if before == skills and not repaired:
                 return
             self._write_manifest(manifest)
@@ -328,18 +345,13 @@ class SkillSyncer:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, list):
             return None
-        seen = set()
         for item in items:
-            if (not isinstance(item, dict) or not safe_segment(item.get("name"))
+            if (not isinstance(item, dict) or not valid_path_segment(item.get("name"))
                     or not isinstance(item.get("id"), str) or not item["id"].isdigit()
                     or not isinstance(item.get("version"), str) or not item["version"]
                     or not re.fullmatch("[a-f0-9]{64}", str(item.get("digest")))
                     or (self._owner and str(item.get("owner_id")) not in ("0", self._owner))):
                 return None
-            key = item["name"].casefold()
-            if key in seen:
-                return None
-            seen.add(key)
         return items
 
     async def _fetch_content(self, endpoint: str, api_key: str, skill_id: str) -> Optional[str]:
