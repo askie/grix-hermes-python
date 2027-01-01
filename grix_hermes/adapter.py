@@ -1981,6 +1981,10 @@ class GrixAdapter(BasePlatformAdapter):
         self._ensure_provider_quota_refresh()
         return True
 
+    def _skill_library(self):
+        from .skill_paths import owner_library
+        return owner_library(getattr(self._client, "owner_id", None))
+
     async def _report_skills(
         self,
         *,
@@ -1999,33 +2003,18 @@ class GrixAdapter(BasePlatformAdapter):
         try:
             from .exec_command import scan_hermes_skills
             from .library_skills import list_library_skills
-            from .skill_paths import resolve_library_skills_dir
             from .skill_sync_state import annotate_sync_states
 
-            entries = scan_hermes_skills()
-            # sync_state 对照库台账（~/.grix/skills），不是启用根。
-            skills = annotate_sync_states(entries, resolve_library_skills_dir())
-            library = list_library_skills(cwd=cwd)
-            if not skills and not library:
-                return False
-            digest = json.dumps(
-                {
-                    "skills": [
-                        f"{s['source']}:{s['name']}:{s.get('sync_state')}" for s in skills
-                    ],
-                    "library": [
-                        f"{s['name']}:{s.get('enable_scopes')}" for s in library
-                    ],
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            )
+            directory = self._skill_library()
+            entries = scan_hermes_skills(owner_dir=directory)
+            skills = annotate_sync_states(entries, directory)
+            library = list_library_skills(cwd=cwd, skills_dir=directory)
+            digest = json.dumps({"skills": skills, "library": library}, ensure_ascii=False, sort_keys=True)
             if not force and digest == self._last_skills_hash:
                 return False
-            self._last_skills_hash = digest
             if self._client:
-                # 启动时主连接的管理性主动调用,不在 packet handler 上下文,显式走主连接。
                 await self._client.send_skills_update(skills, library_skills=library)
+                self._last_skills_hash = digest
                 logger.info(
                     "[%s] Reported %d skill(s), %d library skill(s)",
                     self.name,
@@ -5103,7 +5092,9 @@ class GrixAdapter(BasePlatformAdapter):
             )
             return
         try:
-            await upload_skill(name, self.connection.api_key, self.connection.endpoint)
+            if self._active_client() is not self._client:
+                raise SkillUploadError("Primary connection required")
+            await upload_skill(name, self.connection.api_key, self.connection.endpoint, owner_dir=self._skill_library())
         except SkillUploadError as exc:
             await self._active_client().send_local_action_result(
                 action_id=action.action_id,
@@ -5145,7 +5136,10 @@ class GrixAdapter(BasePlatformAdapter):
         # project scope 只认会话绑定 cwd；Hermes 当前 resolve_cwd 常为 None → unavailable。
         cwd = None
         try:
-            result = await enable_skill(name=name, scope=scope, cwd=cwd, force=force)
+            if self._active_client() is not self._client:
+                raise SkillEnableError("Primary connection required", "BLOCKED")
+            result = await enable_skill(name=name, scope=scope, cwd=cwd, force=force, skills_dir=self._skill_library())
+            await self._report_skills(force=True, cwd=cwd)
             await self._active_client().send_local_action_result(
                 action_id=action.action_id,
                 status=STATUS_OK,
@@ -5179,7 +5173,6 @@ class GrixAdapter(BasePlatformAdapter):
                 error_code="SKILL_ENABLE_FAILED",
                 error_message=str(exc),
             )
-        await self._report_skills(force=True, cwd=cwd)
 
     async def _handle_skill_disable(self, action: GrixLocalAction) -> None:
         """摘掉 enable 建的软链（对齐 connector skill_disable）。"""
@@ -5192,7 +5185,10 @@ class GrixAdapter(BasePlatformAdapter):
         scope = str(params.get("scope") or "").strip()
         cwd = None
         try:
-            result = await disable_skill(name=name, scope=scope, cwd=cwd)
+            if self._active_client() is not self._client:
+                raise SkillEnableError("Primary connection required", "BLOCKED")
+            result = await disable_skill(name=name, scope=scope, cwd=cwd, skills_dir=self._skill_library())
+            await self._report_skills(force=True, cwd=cwd)
             await self._active_client().send_local_action_result(
                 action_id=action.action_id,
                 status=STATUS_OK,
@@ -5226,7 +5222,6 @@ class GrixAdapter(BasePlatformAdapter):
                 error_code="SKILL_DISABLE_FAILED",
                 error_message=str(exc),
             )
-        await self._report_skills(force=True, cwd=cwd)
 
     async def _handle_skill_refresh(self, action: GrixLocalAction) -> None:
         """技能弹窗「下拉刷新」（对齐 connector skill_refresh）：force 重扫本地
@@ -5331,6 +5326,7 @@ class GrixAdapter(BasePlatformAdapter):
 
             owner_id = self._client.owner_id if self._client else None
             if not owner_id:
+                await SkillSyncManager.instance().unregister(self)
                 logger.warning(
                     "[%s] auth_ack 未携带 owner_id，跳过自定义技能同步", self.name
                 )

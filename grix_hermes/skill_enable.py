@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-import shutil
+from uuid import uuid4
 from pathlib import Path
 from typing import Dict, Literal, Optional, Tuple
 
 from .exec_command import _parse_skill_frontmatter
 from .skill_enable_roots import resolve_enable_roots
-from .skill_paths import read_merged_manifest_skills, resolve_library_skills_dir
+from .skill_paths import read_merged_manifest_skills, resolve_library_skills_dir, safe_segment
 from .skill_sync_state import compute_content_digest
 
 EnableScopeStatus = Literal["none", "link", "unmanaged", "conflict", "broken", "blocked"]
@@ -43,13 +44,13 @@ def is_system_skill_entry(entry: Optional[dict]) -> bool:
 
 
 def _read_manifest(skills_dir: Path) -> Dict[str, dict]:
-    # 合并全部 owner 的同步台账（.grix-sync*.json）：enable 对多 owner 技能取并集。
+    # 生产调用传入认证账号的专属目录，只读取这一份台账。
     return read_merged_manifest_skills(skills_dir)
 
 
 def _read_dir_digest(dir_path: Path) -> Optional[str]:
     try:
-        content = (dir_path / "SKILL.md").read_text(encoding="utf-8")
+        content = (dir_path / "SKILL.md").read_bytes().decode("utf-8")
         return compute_content_digest(content)
     except Exception:
         return None
@@ -61,10 +62,11 @@ def compute_enable_scope(
     target_root: Optional[Path],
     system: bool,
     source_digest: str,
+    source_dir: Optional[Path] = None,
 ) -> EnableScopeReport:
     if target_root is None:
         return "unavailable"
-    if is_reserved_name(name) or system:
+    if not safe_segment(name) or is_reserved_name(name) or system:
         return "blocked"
 
     target_path = target_root / name
@@ -79,6 +81,8 @@ def compute_enable_scope(
                 return "broken"
             if (real / MANAGED_MARKER).exists():
                 return "blocked"
+            if source_dir and not _is_linked_to_source(target_path, source_dir):
+                return "broken" if _legacy_link(target_path, source_dir, name) else "conflict"
             return "link"
         if target_path.is_dir():
             if (target_path / MANAGED_MARKER).exists():
@@ -94,9 +98,31 @@ def compute_enable_scope(
 
 def _is_linked_to_source(target_path: Path, source_dir: Path) -> bool:
     try:
-        return target_path.resolve() == source_dir.resolve()
+        return os.path.abspath(target_path.parent / target_path.readlink()) == os.path.abspath(source_dir)
     except Exception:
         return False
+
+
+def _legacy_link(target: Path, source: Path, name: str) -> bool:
+    owner = source.parent.name
+    if source.parent.parent.name != ".owners" or not owner.isdigit():
+        return False
+    root = source.parent.parent.parent
+    old = root / source.name
+    if not _is_linked_to_source(target, old) or old.is_symlink():
+        return False
+    for path in (root / ".grix-sync.json", root / f".grix-sync-{owner}.json"):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            entry = json.loads(path.read_text(encoding="utf-8"))["skills"][name]
+            file = old / "SKILL.md"
+            if (entry["owner_id"] == owner and entry["dir"] == old.name and not file.is_symlink()
+                    and list(old.iterdir()) == [file] and _read_dir_digest(old) == entry["digest"]):
+                return True
+        except (KeyError, TypeError, OSError, ValueError):
+            continue
+    return False
 
 
 def _create_skill_link(source_dir: Path, target_path: Path) -> None:
@@ -136,11 +162,16 @@ def _load_source(
 ) -> Tuple[Path, str]:
     source_dir = skills_dir / str(entry.get("dir") or "")
     try:
-        content = (source_dir / "SKILL.md").read_text(encoding="utf-8")
+        file = source_dir / "SKILL.md"
+        if source_dir.is_symlink() or file.is_symlink() or not file.is_file():
+            raise OSError("Invalid library source")
+        content = file.read_bytes().decode("utf-8")
     except Exception as exc:
         raise SkillEnableError(
             f'failed to read library skill "{name}": {exc}', "SKILL_FILE_MISSING"
         ) from exc
+    if compute_content_digest(content) != entry["digest"]:
+        raise SkillEnableError("Library skill changed locally", "CONFLICT")
     parsed = _parse_skill_frontmatter(content)
     if parsed.get("name") != name:
         raise SkillEnableError(
@@ -179,6 +210,8 @@ async def enable_skill(
     name = (name or "").strip()
     if not name:
         raise SkillEnableError("name is required", "MISSING_SKILL_NAME")
+    if not safe_segment(name):
+        raise SkillEnableError("Invalid skill name", "INVALID_SKILL_NAME")
     if scope not in ("global", "project"):
         raise SkillEnableError(f"invalid scope: {scope}", "INVALID_SCOPE")
     scope_name: EnableScopeName = scope  # type: ignore[assignment]
@@ -233,17 +266,33 @@ async def enable_skill(
                     "path": str(target_path),
                     "changed": False,
                 }
-            if force != "replace_link":
+            if force != "replace_link" and not _legacy_link(target_path, source_dir, name):
                 raise SkillEnableError(
                     f'"{name}" is already linked elsewhere; pass force="replace_link" to overwrite',
                     "NEEDS_FORCE",
                 )
 
-        if status in ("broken", "link"):
-            _remove_skill_link(target_path)
-        elif status == "unmanaged":
-            shutil.rmtree(target_path, ignore_errors=True)
-        _create_skill_link(source_dir, target_path)
+        if status == "broken" and not _is_linked_to_source(target_path, source_dir) and force != "replace_link":
+            raise SkillEnableError("Unrelated broken link", "NEEDS_FORCE")
+        if status == "none":
+            _create_skill_link(source_dir, target_path)
+        else:
+            if status == "unmanaged":
+                file = target_path / "SKILL.md"
+                if file.is_symlink() or list(target_path.iterdir()) != [file] or _read_dir_digest(target_path) != digest:
+                    raise SkillEnableError("Local directory contains additional files", "CONFLICT")
+            backup = target_root / (".grix-replace-" + uuid4().hex)
+            target_path.rename(backup)
+            try:
+                _create_skill_link(source_dir, target_path)
+            except OSError:
+                backup.rename(target_path)
+                raise
+            if status == "unmanaged":
+                (backup / "SKILL.md").unlink()
+                backup.rmdir()
+            else:
+                _remove_skill_link(backup)
         return {
             "name": name,
             "scope": scope_name,
@@ -255,6 +304,7 @@ async def enable_skill(
 
 async def disable_skill(
     *,
+    skills_dir: Optional[Path] = None,
     name: str,
     scope: str,
     home: Optional[Path] = None,
@@ -263,6 +313,8 @@ async def disable_skill(
     name = (name or "").strip()
     if not name:
         raise SkillEnableError("name is required", "MISSING_SKILL_NAME")
+    if not safe_segment(name):
+        raise SkillEnableError("Invalid skill name", "INVALID_SKILL_NAME")
     if scope not in ("global", "project"):
         raise SkillEnableError(f"invalid scope: {scope}", "INVALID_SCOPE")
     scope_name: EnableScopeName = scope  # type: ignore[assignment]
@@ -283,6 +335,10 @@ async def disable_skill(
                 f'"{name}" at {target_path} is a real directory, not a managed link, and cannot be disabled',
                 "NOT_MANAGED",
             )
+        lib = skills_dir or resolve_library_skills_dir()
+        entry = _read_manifest(lib).get(name)
+        if not entry or not _is_linked_to_source(target_path, lib / entry["dir"]):
+            raise SkillEnableError("Not a link to this library skill", "NOT_MANAGED")
         _remove_skill_link(target_path)
         return {
             "name": name,

@@ -6,6 +6,7 @@ skill_sync，本机既有的 SkillSyncer 会照常拉取并把该技能记入台
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from .exec_command import SkillEntry, scan_hermes_skills
@@ -59,11 +60,12 @@ async def upload_skill(
     api_key: str,
     ws_url: str,
     post_json: Optional[PostJson] = None,
+    owner_dir: Optional[Path] = None,
 ) -> None:
     """读取技能全文并 POST 到平台 upload 接口，成功后平台已入库。"""
-    skill = find_uploadable_skill(name)
+    skill = find_uploadable_skill(name, scan_hermes_skills(owner_dir=owner_dir)) if owner_dir else find_uploadable_skill(name)
     try:
-        content = skill.file_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
+        content = skill.file_path.read_bytes().decode("utf-8")  # type: ignore[union-attr]
     except Exception as exc:
         raise SkillUploadError(f"failed to read skill file: {exc}") from exc
 

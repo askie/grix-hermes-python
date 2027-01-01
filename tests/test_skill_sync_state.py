@@ -32,7 +32,7 @@ def _write_skill(base: Path, name: str, content: str) -> Path:
 
 
 def _write_manifest(base: Path, skills: dict) -> None:
-    (base / ".grix-sync.json").write_text(json.dumps({"skills": skills}), encoding="utf-8")
+    (base / ".grix-sync.json").write_text(json.dumps({"skills": {k: dict(v, dir=k) for k, v in skills.items()}}), encoding="utf-8")
 
 
 def test_no_manifest_entry_is_unsynced():

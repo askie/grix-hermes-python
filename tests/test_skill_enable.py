@@ -70,7 +70,7 @@ def test_enable_creates_symlink_and_disable_removes():
         )
         assert again["changed"] is False
 
-        disabled = asyncio.run(disable_skill(name="demo", scope="global", home=home))
+        disabled = asyncio.run(disable_skill(name="demo", scope="global", home=home, skills_dir=lib))
         assert disabled["removed"] is True
         assert not target.exists() and not target.is_symlink()
 
@@ -273,3 +273,38 @@ def test_migrate_does_not_overwrite_user_skill_at_name_slot():
         assert (lib / "synced-dir" / "SKILL.md").exists()
         assert user.is_dir() and not user.is_symlink()
         assert (user / "SKILL.md").read_text(encoding="utf-8") == _fm("mine", "user")
+
+
+def test_unrelated_link_and_additional_files_are_not_removed(tmp_path):
+    import pytest
+
+    lib = tmp_path / "library"
+    _write_lib(lib, "demo")
+    slot = tmp_path / ".hermes" / "skills" / "demo"
+    slot.parent.mkdir(parents=True)
+    slot.symlink_to(tmp_path / "other", target_is_directory=True)
+    with pytest.raises(SkillEnableError):
+        asyncio.run(disable_skill(name="demo", scope="global", home=tmp_path, skills_dir=lib))
+    assert slot.is_symlink()
+    slot.unlink()
+    slot.mkdir()
+    (slot / "SKILL.md").write_text(_fm("demo"))
+    (slot / "user.txt").write_text("mine")
+    with pytest.raises(SkillEnableError):
+        asyncio.run(enable_skill(name="demo", scope="global", home=tmp_path,
+                                 skills_dir=lib, force="replace_with_link"))
+    assert (slot / "user.txt").read_text() == "mine"
+
+
+def test_reenable_verified_legacy_link_preserves_legacy_copy(tmp_path):
+    lib = tmp_path / "library"
+    owned = lib / ".owners" / "1"
+    _write_lib(lib, "demo")
+    _write_lib(owned, "demo")
+    slot = tmp_path / ".hermes" / "skills" / "demo"
+    slot.parent.mkdir(parents=True)
+    slot.symlink_to(lib / "demo", target_is_directory=True)
+    assert list_library_skills(home=tmp_path, skills_dir=owned)[0]["enable_scopes"]["global"] == "broken"
+    asyncio.run(enable_skill(name="demo", scope="global", home=tmp_path, skills_dir=owned))
+    assert slot.resolve() == (owned / "demo").resolve()
+    assert (lib / "demo" / "SKILL.md").read_text() == _fm("demo")

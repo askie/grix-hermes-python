@@ -153,7 +153,7 @@ def _dedupe_skills(entries: List[SkillEntry]) -> List[SkillEntry]:
     return out
 
 
-def scan_hermes_skills() -> List[SkillEntry]:
+def scan_hermes_skills(*, owner_dir: Optional[Path] = None) -> List[SkillEntry]:
     """Scan Hermes skill directories for SKILL.md files.
 
     递归扫描以覆盖 Hermes 官方 ``category/skill/SKILL.md`` 布局。内置
@@ -170,7 +170,18 @@ def scan_hermes_skills() -> List[SkillEntry]:
     home_skills = Path.home() / ".hermes" / "skills"
     results.extend(_scan_skill_dir(home_skills, "global", managed=False))
 
-    return _dedupe_skills(results)
+    from .skill_paths import resolve_library_skills_dir, safe_root
+    library = resolve_library_skills_dir().resolve()
+    visible = []
+    for item in results:
+        try:
+            file = item.file_path.resolve() if item.file_path else None
+            if file and file.is_relative_to(library) and not (owner_dir and safe_root(owner_dir) and file.is_relative_to(owner_dir.resolve())):
+                continue
+            visible.append(item)
+        except (OSError, RuntimeError):
+            continue
+    return _dedupe_skills(visible)
 
 
 def handle_skills_command() -> str:

@@ -12,13 +12,16 @@ from .skill_paths import read_merged_manifest_skills, resolve_library_skills_dir
 
 
 def _read_manifest(skills_dir: Path) -> Dict[str, dict]:
-    # 合并全部 owner 的同步台账（.grix-sync*.json）：库上报对多 owner 技能取并集。
+    # 生产调用传入认证账号的专属目录，只读取这一份台账。
     return read_merged_manifest_skills(skills_dir)
 
 
 def _read_description(skills_dir: Path, dir_name: str) -> str:
     try:
-        content = (skills_dir / dir_name / "SKILL.md").read_text(encoding="utf-8")
+        file = skills_dir / dir_name / "SKILL.md"
+        if file.parent.is_symlink() or file.is_symlink() or not file.is_file():
+            return ""
+        content = file.read_text(encoding="utf-8")
         return str(_parse_skill_frontmatter(content).get("description") or "")
     except Exception:
         return ""
@@ -55,12 +58,14 @@ def list_library_skills(
                     target_root=roots.global_root,
                     system=system,
                     source_digest=digest,
+                    source_dir=lib_dir / dir_name,
                 ),
                 "project": compute_enable_scope(
                     name=name,
                     target_root=roots.project_root,
                     system=system,
                     source_digest=digest,
+                    source_dir=lib_dir / dir_name,
                 ),
             },
         }

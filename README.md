@@ -166,6 +166,20 @@ Hermes mirrors grix-connector's durable terminal outbox for `event_result` /
 **before** this Hermes version. Keep protocol semantics identical to
 grix-connector — do not invent a parallel commit scheme.
 
+## Synced library skills
+
+The authenticated primary connection syncs each account to
+`$GRIX_CONNECTOR_HOME/skills/.owners/<owner_id>/` (default base `~/.grix`).
+Hermes and grix-connector share this layout. Upgrade both together. The
+cache contains the synced SKILL.md text and its manifest. Enabling a skill
+links it into the Hermes discovery directory. Native processes running as
+the same OS user can still read shared discovery directories.
+
+Keep the previous library intact. Re-enable a verified, unchanged legacy
+link to switch to the new account copy. If ownership is unclear or files
+were edited or added locally, review them first. Do not delete the old
+library while links still point into it.
+
 ## Plugin skills
 
 After installation, Hermes can load these namespaced skills:

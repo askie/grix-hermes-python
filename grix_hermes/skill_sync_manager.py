@@ -7,7 +7,7 @@ content 重拉风暴；且每轮成功都无条件强制全量上报，agent_ski
 
 本管理器按 owner_id 分桶：同 owner 的多个 agent 共享一个 SkillSyncer（聚合各
 agent 的 (endpoint, api_key) 凭证，syncer 每轮取首个可达者，对齐 connector
-pickReachable）；台账按 owner 隔离为 ``.grix-sync-<owner_id>.json``。某 owner
+pickReachable）；技能与台账按 owner 隔离到 ``.owners/<owner_id>/``。某 owner
 首个 adapter 注册时启动 syncer，最后一个注销时停止并清理。仅台账真变化时才
 回调该 owner 所有已注册 adapter 的 on_change（真实变更很罕见，不做单 reporter
 去重，不依赖服务端扇入行为）。
@@ -94,6 +94,8 @@ class SkillSyncManager:
         await——多 agent 同时重连不被串行化。
         """
         owner_key = sanitize_owner_id(owner_id)
+        if any(key != owner_key and adapter in bucket.adapters for key, bucket in self._buckets.items()):
+            await self.unregister(adapter)
         start_syncer: Optional[SkillSyncer] = None
         async with self._lock:
             bucket = self._buckets.get(owner_key)

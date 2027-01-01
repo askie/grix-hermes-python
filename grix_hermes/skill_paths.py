@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 from pathlib import Path
 from typing import Dict, Optional
@@ -18,25 +19,41 @@ logger = logging.getLogger(__name__)
 GRIX_HOME_ENV = "GRIX_CONNECTOR_HOME"
 MANIFEST_FILE = ".grix-sync.json"
 
-# 技能目录下所有同步台账的匹配式：旧版 .grix-sync.json + 按 owner 隔离的
-# .grix-sync-<owner_id>.json（多 owner 宿主机每 owner 一份，见 skill_sync_manager）。
+# 仅兼容旧版根目录中的台账名，账号专属目录使用 MANIFEST_FILE。
 OWNER_MANIFEST_GLOB = ".grix-sync*.json"
 
 
-def read_merged_manifest_skills(skills_dir: Path) -> Dict[str, dict]:
-    """合并读取技能目录下所有同步台账的技能条目（name -> entry）。
+def safe_segment(value: object) -> bool:
+    return (isinstance(value, str) and bool(value) and value.strip() == value
+            and not value.startswith(".") and ".." not in value
+            and not re.search(r"[/\\\x00-\x1f\x7f]", value))
 
-    多 owner 机器上每个 owner 一份台账；消费方（library_skills / skill_enable /
-    skill_sync_state）看到的是全部平台同步技能的并集。同名技能（多 owner 各自
-    拥有）后读到的覆盖先读到的——与同步器"同名共享目录、后写覆盖"的已知限制
-    一致。单份损坏只跳过该份，不影响其它台账。
-    """
+
+def owner_library(owner_id: object, root: Optional[Path] = None) -> Path:
+    owner = str(owner_id or "")
+    if not re.fullmatch(r"[1-9][0-9]*", owner):
+        raise ValueError("Missing authenticated library owner")
+    return (root or resolve_library_skills_dir()) / ".owners" / owner
+
+
+def safe_root(root: Path) -> bool:
+    paths = (root, root.parent, root.parent.parent) if root.parent.name == ".owners" else (root,)
+    return all(not p.is_symlink() for p in paths)
+
+
+def read_merged_manifest_skills(skills_dir: Path) -> Dict[str, dict]:
+    """只读取调用者传入的账号目录，忽略损坏的台账和非法路径。"""
     merged: Dict[str, dict] = {}
+    if not safe_root(skills_dir):
+        return merged
     try:
-        paths = sorted(skills_dir.glob(OWNER_MANIFEST_GLOB))
+        paths = ([skills_dir / MANIFEST_FILE] if skills_dir.parent.name == ".owners"
+                 else sorted(skills_dir.glob(OWNER_MANIFEST_GLOB)))
     except Exception:
         return merged
     for path in paths:
+        if path.is_symlink():
+            continue
         try:
             parsed = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
@@ -45,7 +62,7 @@ def read_merged_manifest_skills(skills_dir: Path) -> Dict[str, dict]:
         if not isinstance(skills, dict):
             continue
         for name, entry in skills.items():
-            if isinstance(entry, dict):
+            if safe_segment(name) and isinstance(entry, dict) and safe_segment(entry.get("dir")):
                 merged[name] = entry
     return merged
 

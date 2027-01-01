@@ -1,8 +1,8 @@
 """Skill sync-state identification for the toolbar upload button (docs/architecture/39).
 
 Mirrors grix-connector's ``src/core/skill-sync/sync-state.ts``. Compares a skill's
-local content digest against the sync manifests (``.grix-sync*.json``，按 owner
-隔离，合并读取） that ``skill_syncer.py`` maintains under ``~/.grix/skills`` to
+local content digest against the authenticated account's manifest in
+``~/.grix/skills/.owners/<owner_id>/`` to
 classify each non-managed skill as synced / modified / unsynced. Digest algorithm
 matches the backend's ``skillDigest`` exactly: sha256 over the raw SKILL.md text,
 no normalization — so a byte-identical local copy always compares equal.
@@ -24,7 +24,7 @@ def compute_content_digest(content: str) -> str:
 
 
 def _read_manifest_digests(skills_dir: Path) -> Dict[str, str]:
-    # 合并全部 owner 的同步台账取 digest 并集（多 owner 宿主机每 owner 一份台账）。
+    # 生产调用传入认证账号的专属目录，只读取这一份台账。
     out: Dict[str, str] = {}
     for name, entry in read_merged_manifest_skills(skills_dir).items():
         if isinstance(entry.get("digest"), str):
@@ -49,7 +49,7 @@ def annotate_sync_states(skills: List[SkillEntry], skills_dir: Path) -> List[dic
         }
         if not skill.managed and skill.file_path is not None:
             try:
-                content = skill.file_path.read_text(encoding="utf-8")
+                content = skill.file_path.read_bytes().decode("utf-8")
             except Exception:
                 content = None
             if content is not None:

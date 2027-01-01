@@ -5,7 +5,7 @@
 非法名净化与碰撞哈希、缺 content 字段跳过、触发补轮、stop 清位。
 owner 级改造新增：多凭证取首个可达、台账无变化不写盘不回调、
 digest 命中回填后不振荡、跨 owner 台账隔离与删除保护、
-owner syncer 首次 start 收养并删除旧版 .grix-sync.json、台账原子写。
+owner syncer 不自动收养旧版 .grix-sync.json、台账原子写。
 """
 
 import asyncio
@@ -35,6 +35,10 @@ def test_default_interval_is_six_hour_safety_net():
     assert DEFAULT_INTERVAL_S == 6 * 3600
 
 
+def sha(body: str) -> str:
+    return hashlib.sha256(body.encode()).hexdigest()
+
+
 def make_fetch(list_items: List[Dict[str, Any]], contents: Dict[str, str]):
     """构造按 URL 路由的假 fetch_json：清单与单条内容各返回预置数据。"""
 
@@ -43,7 +47,7 @@ def make_fetch(list_items: List[Dict[str, Any]], contents: Dict[str, str]):
     async def fetch(url: str, api_key: str) -> Optional[Dict[str, Any]]:
         calls.append(url)
         if url.endswith("/v1/agent-api/skills"):
-            return {"code": 0, "data": {"items": list_items}}
+            return {"code": 0, "data": {"items": [dict(item, digest=sha(contents[item["id"]])) for item in list_items]}}
         for sid, content in contents.items():
             if f"/skills/{sid}/content" in url:
                 return {"code": 0, "data": {"content": content}}
@@ -65,21 +69,21 @@ def test_first_sync_writes_skill_and_manifest():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch = make_fetch(
-            [{"id": "10", "name": "报告规范", "version": "1", "digest": "d1"}],
+            [{"id": "10", "name": "报告规范", "version": "1", "digest": sha("c1")}],
             {"10": "# 报告规范\n内容"},
         )
         asyncio.run(new_syncer(tmp, fetch).sync_once())
 
         assert (tmp / "报告规范" / "SKILL.md").read_text(encoding="utf-8") == "# 报告规范\n内容"
         manifest = read_manifest(tmp)
-        assert manifest["skills"]["报告规范"]["digest"] == "d1"
+        assert manifest["skills"]["报告规范"]["digest"] == sha("# 报告规范\n内容")
 
 
 def test_unchanged_digest_skips_content_fetch():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "c1"}
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1")}], {"10": "c1"}
         )
         s = new_syncer(tmp, fetch)
         asyncio.run(s.sync_once())
@@ -93,7 +97,7 @@ def test_platform_deleted_removes_local_synced_only():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "c1"}
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1")}], {"10": "c1"}
         )
         s = new_syncer(tmp, fetch)
         asyncio.run(s.sync_once())
@@ -115,7 +119,7 @@ def test_unreachable_platform_never_deletes_local():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "c1"}
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1")}], {"10": "c1"}
         )
         asyncio.run(new_syncer(tmp, fetch).sync_once())
 
@@ -124,7 +128,7 @@ def test_unreachable_platform_never_deletes_local():
 
         asyncio.run(new_syncer(tmp, unreachable).sync_once())
         assert (tmp / "a" / "SKILL.md").exists()
-        assert read_manifest(tmp)["skills"]["a"]["digest"] == "d1"
+        assert read_manifest(tmp)["skills"]["a"]["digest"] == sha("c1")
 
 
 def test_missing_content_field_skipped_no_empty_file():
@@ -134,8 +138,8 @@ def test_missing_content_field_skipped_no_empty_file():
         async def fetch(url: str, api_key: str):
             if url.endswith("/v1/agent-api/skills"):
                 return {"code": 0, "data": {"items": [
-                    {"id": "15", "name": "broken", "version": "1", "digest": "d1"},
-                    {"id": "16", "name": "fine", "version": "1", "digest": "d2"},
+                    {"id": "15", "name": "broken", "version": "1", "digest": sha("c1")},
+                    {"id": "16", "name": "fine", "version": "1", "digest": sha("ok")},
                 ]}}
             if "/skills/15/" in url:
                 return {"code": 0, "data": {}}
@@ -146,7 +150,7 @@ def test_missing_content_field_skipped_no_empty_file():
         assert (tmp / "fine" / "SKILL.md").read_text(encoding="utf-8") == "ok"
         manifest = read_manifest(tmp)
         assert "broken" not in manifest["skills"]
-        assert manifest["skills"]["fine"]["digest"] == "d2"
+        assert manifest["skills"]["fine"]["digest"] == sha("ok")
 
 
 def test_safe_dir_name_rules():
@@ -172,14 +176,14 @@ def test_unsafe_name_skipped_in_sync():
         tmp = Path(d)
         fetch = make_fetch(
             [
-                {"id": "20", "name": "..", "version": "1", "digest": "d1"},
+                {"id": "20", "name": "..", "version": "1", "digest": sha("c1")},
                 {"id": "21", "name": "好技能", "version": "1", "digest": "d2"},
             ],
             {"20": "evil", "21": "good"},
         )
         asyncio.run(new_syncer(tmp, fetch).sync_once())
-        assert (tmp / "好技能" / "SKILL.md").exists()
-        assert ".." not in read_manifest(tmp)["skills"]
+        assert not (tmp / "好技能" / "SKILL.md").exists()  # reject incomplete snapshots
+        assert not (tmp / ".grix-sync.json").exists()
 
 
 def test_trigger_during_sync_reruns_after():
@@ -193,7 +197,7 @@ def test_trigger_during_sync_reruns_after():
                 state["round"] += 1
                 if state["round"] == 1:
                     await gate.wait()  # 卡住第一轮，让 trigger 在 running 期间到达
-                digest = "d1" if state["round"] == 1 else "d2"
+                digest = sha(f"content-r{state['round']}")
                 return {"code": 0, "data": {"items": [
                     {"id": "10", "name": "a", "version": str(state["round"]), "digest": digest},
                 ]}}
@@ -212,12 +216,12 @@ def test_trigger_during_sync_reruns_after():
             for _ in range(100):
                 await asyncio.sleep(0.02)
                 manifest = read_manifest(tmp)
-                if manifest["skills"].get("a", {}).get("digest") == "d2":
+                if manifest["skills"].get("a", {}).get("digest") == sha("content-r2"):
                     return manifest
             raise AssertionError("rerun round did not converge")
 
         manifest = asyncio.run(scenario())
-        assert manifest["skills"]["a"]["digest"] == "d2"
+        assert manifest["skills"]["a"]["digest"] == sha("content-r2")
         assert (tmp / "a" / "SKILL.md").read_text(encoding="utf-8") == "content-r2"
 
 
@@ -255,7 +259,7 @@ def test_digest_change_refetches_and_overwrites():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch1 = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "v1"}
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1")}], {"10": "v1"}
         )
         asyncio.run(new_syncer(tmp, fetch1).sync_once())
         assert (tmp / "a" / "SKILL.md").read_text(encoding="utf-8") == "v1"
@@ -266,7 +270,7 @@ def test_digest_change_refetches_and_overwrites():
         asyncio.run(new_syncer(tmp, fetch2).sync_once())
         assert (tmp / "a" / "SKILL.md").read_text(encoding="utf-8") == "v2"
         m = read_manifest(tmp)
-        assert m["skills"]["a"]["digest"] == "d2"
+        assert m["skills"]["a"]["digest"] == sha("v2")
         assert m["skills"]["a"]["version"] == "2"
 
 
@@ -276,7 +280,7 @@ def test_collision_names_land_distinct_dirs_and_delete_one_keeps_other():
         tmp = Path(d)
         fetch = make_fetch(
             [
-                {"id": "30", "name": "a:b", "version": "1", "digest": "d1"},
+                {"id": "30", "name": "a:b", "version": "1", "digest": sha("c1")},
                 {"id": "31", "name": "a?b", "version": "1", "digest": "d2"},
             ],
             {"30": "colon", "31": "question"},
@@ -298,7 +302,7 @@ def test_collision_names_land_distinct_dirs_and_delete_one_keeps_other():
         assert "a:b" not in read_manifest(tmp)["skills"]
 
 
-def test_dir_rule_migration_cleans_old_dir():
+def test_dir_rule_migration_preserves_unverified_dir():
     # 历史 manifest 记的旧目录名与新净化规则产出不同：迁到新目录并清掉旧目录。
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -315,9 +319,8 @@ def test_dir_rule_migration_cleans_old_dir():
         asyncio.run(new_syncer(tmp, fetch).sync_once())
         m = read_manifest(tmp)
         new_dir = m["skills"]["a:b"]["dir"]
-        assert new_dir != "a_b"
-        assert (tmp / new_dir / "SKILL.md").read_text(encoding="utf-8") == "new"
-        assert not old_dir.exists()
+        assert new_dir == "a_b"
+        assert (old_dir / "SKILL.md").read_text() == "old"  # cannot prove ownership
 
 
 def test_unchanged_manifest_skips_write_and_on_change():
@@ -331,7 +334,7 @@ def test_unchanged_manifest_skips_write_and_on_change():
             hits.append(1)
 
         fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "c1"}
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1")}], {"10": "c1"}
         )
         s = new_syncer(tmp, fetch, on_change=on_change)
         orig_write = s._write_manifest
@@ -348,7 +351,7 @@ def test_unchanged_manifest_skips_write_and_on_change():
         assert hits == [1] and writes == [1]
         # 第三轮元数据真变化（version 升、digest 不变）：写盘 + 回调。
         fetch2 = make_fetch(
-            [{"id": "10", "name": "a", "version": "2", "digest": "d1"}], {"10": "c1"}
+            [{"id": "10", "name": "a", "version": "2", "digest": sha("c1")}], {"10": "c1"}
         )
         s2 = new_syncer(tmp, fetch2, on_change=on_change)
         s2._write_manifest = spy_write
@@ -361,14 +364,14 @@ def test_digest_hit_backfills_owner_id_and_system():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch1 = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "c1"}
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1")}], {"10": "c1"}
         )
         asyncio.run(new_syncer(tmp, fetch1).sync_once())
         m = read_manifest(tmp)
         assert "owner_id" not in m["skills"]["a"] or m["skills"]["a"].get("owner_id") is None
 
         fetch2 = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1", "owner_id": "0"}],
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1"), "owner_id": "0"}],
             {"10": "c1"},
         )
         asyncio.run(new_syncer(tmp, fetch2).sync_once())
@@ -383,7 +386,7 @@ def test_numeric_owner_id_zero_marks_system():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1", "owner_id": 0}],
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1"), "owner_id": 0}],
             {"10": "c1"},
         )
         asyncio.run(new_syncer(tmp, fetch).sync_once())
@@ -399,7 +402,7 @@ def test_digest_hit_backfill_then_stable_no_oscillation():
         (tmp / "a").mkdir()
         (tmp / "a" / "SKILL.md").write_text("c1", encoding="utf-8")
         (tmp / ".grix-sync.json").write_text(
-            json.dumps({"skills": {"a": {"id": "10", "version": "1", "digest": "d1", "dir": "a"}}}),
+            json.dumps({"skills": {"a": {"id": "10", "version": "1", "digest": sha("c1"), "dir": "a"}}}),
             encoding="utf-8",
         )
         hits = []
@@ -409,7 +412,7 @@ def test_digest_hit_backfill_then_stable_no_oscillation():
             hits.append(1)
 
         fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1", "owner_id": "0"}],
+            [{"id": "10", "name": "a", "version": "1", "digest": sha("c1"), "owner_id": "0"}],
             {"10": "c1"},
         )
         s = new_syncer(tmp, fetch, on_change=on_change)
@@ -443,7 +446,7 @@ def test_pick_first_reachable_credential():
                 return None
             if url.endswith("/v1/agent-api/skills"):
                 return {"code": 0, "data": {"items": [
-                    {"id": "10", "name": "a", "version": "1", "digest": "d1"},
+                    {"id": "10", "name": "a", "version": "1", "digest": sha("c1")},
                 ]}}
             return {"code": 0, "data": {"content": "c1"}}
 
@@ -462,7 +465,7 @@ def test_pick_first_reachable_credential():
         )
         asyncio.run(s2.sync_once())
         assert (tmp / "a" / "SKILL.md").exists()
-        assert read_manifest(tmp)["skills"]["a"]["digest"] == "d1"
+        assert read_manifest(tmp)["skills"]["a"]["digest"] == sha("c1")
 
 
 def test_update_credentials_takes_effect_next_round():
@@ -483,7 +486,7 @@ def test_update_credentials_takes_effect_next_round():
             tried.append(api_key)
             if url.endswith("/v1/agent-api/skills"):
                 return {"code": 0, "data": {"items": [
-                    {"id": "10", "name": "a", "version": "1", "digest": "d1"},
+                    {"id": "10", "name": "a", "version": "1", "digest": sha("c1")},
                 ]}}
             return {"code": 0, "data": {"content": "c1"}}
 
@@ -492,7 +495,7 @@ def test_update_credentials_takes_effect_next_round():
         asyncio.run(s.sync_once())
         assert (tmp / "a" / "SKILL.md").exists()
         assert tried and all(k == "good" for k in tried)
-        assert read_manifest(tmp)["skills"]["a"]["digest"] == "d1"
+        assert read_manifest(tmp)["skills"]["a"]["digest"] == sha("c1")
 
 
 def test_cross_owner_manifests_isolated_no_mutual_delete():
@@ -503,7 +506,7 @@ def test_cross_owner_manifests_isolated_no_mutual_delete():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         fetch_a = make_fetch(
-            [{"id": "10", "name": "shared", "version": "1", "digest": "d1", "owner_id": "1"}],
+            [{"id": "10", "name": "shared", "version": "1", "digest": sha("c1"), "owner_id": "1"}],
             {"10": "from-a"},
         )
         fetch_b = make_fetch(
@@ -520,151 +523,32 @@ def test_cross_owner_manifests_isolated_no_mutual_delete():
         )
         asyncio.run(sa.sync_once())
         asyncio.run(sb.sync_once())
-        # 各自独立台账；同名技能共享同一目录、后写覆盖（已知限制）。
-        ma = json.loads((tmp / ".grix-sync-1.json").read_text(encoding="utf-8"))
-        mb = json.loads((tmp / ".grix-sync-2.json").read_text(encoding="utf-8"))
-        assert ma["skills"]["shared"]["owner_id"] == "1"
-        assert mb["skills"]["shared"]["owner_id"] == "2"
-        assert (tmp / "shared" / "SKILL.md").read_text(encoding="utf-8") == "from-b"
-
-        # owner A 平台删掉该技能：A 摘条目，但 B 的台账仍引用该目录 → 目录保留。
-        sa2 = SkillSyncer(
-            [(ENDPOINT, "ka")], skills_dir=tmp, fetch_json=make_fetch([], {}),
-            manifest_file=".grix-sync-1.json",
-        )
-        asyncio.run(sa2.sync_once())
-        ma2 = json.loads((tmp / ".grix-sync-1.json").read_text(encoding="utf-8"))
-        assert ma2["skills"] == {}
-        assert (tmp / "shared" / "SKILL.md").exists()
-        mb2 = json.loads((tmp / ".grix-sync-2.json").read_text(encoding="utf-8"))
-        assert "shared" in mb2["skills"]
-
-        # owner B 也删掉后：无任何台账引用，目录才被清掉。
-        sb2 = SkillSyncer(
-            [(ENDPOINT, "kb")], skills_dir=tmp, fetch_json=make_fetch([], {}),
-            manifest_file=".grix-sync-2.json",
-        )
-        asyncio.run(sb2.sync_once())
-        assert not (tmp / "shared").exists()
+        a = tmp / ".owners" / "1"
+        b = tmp / ".owners" / "2"
+        assert read_manifest(a)["skills"]["shared"]["owner_id"] == "1"
+        assert read_manifest(b)["skills"]["shared"]["owner_id"] == "2"
+        assert (a / "shared" / "SKILL.md").read_text() == "from-a"
+        assert (b / "shared" / "SKILL.md").read_text() == "from-b"
+        sa._fetch_json = make_fetch([], {})
+        asyncio.run(sa.sync_once())
+        assert not (a / "shared").exists()
+        assert (b / "shared" / "SKILL.md").read_text() == "from-b"
 
 
-def test_legacy_manifest_adopted_on_first_start_and_removed():
-    """owner syncer 首次 start 收养旧 .grix-sync.json（改名）并删除旧文件。
+def test_owner_does_not_adopt_or_delete_legacy_files(tmp_path):
+    legacy = tmp_path / ".grix-sync.json"
+    legacy.write_text(json.dumps({"skills": {"old": {"dir": "old", "digest": sha("old")}}}))
+    (tmp_path / "old").mkdir()
+    (tmp_path / "old" / "SKILL.md").write_text("old")
 
-    旧台账滞留会让平台已删除的技能在合并读取（library/enable/sync-state）
-    下永久可见、目录因跨台账删除保护永不清理——删除语义在存量机器失效。
-    """
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        (tmp / "x").mkdir()
-        (tmp / "x" / "SKILL.md").write_text("c", encoding="utf-8")
-        # 旧版台账（升级前写入）引用目录 x；平台侧该技能已删除。
-        (tmp / ".grix-sync.json").write_text(
-            json.dumps({"skills": {"legacy": {"id": "1", "version": "1", "digest": "d", "dir": "x"}}}),
-            encoding="utf-8",
-        )
+    async def scenario():
+        syncer = new_syncer(tmp_path, make_fetch([], {}), manifest_file=".grix-sync-9.json")
+        await syncer.start()
+        syncer.stop()
 
-        async def scenario():
-            s = SkillSyncer(
-                [(ENDPOINT, "k9")], skills_dir=tmp, fetch_json=make_fetch([], {}),
-                manifest_file=".grix-sync-9.json",
-            )
-            await s.start()
-            s.stop()
-
-        asyncio.run(scenario())
-        # 旧文件已消亡；收养条目并入本 owner 台账后，本轮远端为空 → 摘条目并
-        # 清掉不再被任何台账引用的目录。
-        assert not (tmp / ".grix-sync.json").exists()
-        m9 = json.loads((tmp / ".grix-sync-9.json").read_text(encoding="utf-8"))
-        assert m9["skills"] == {}
-        assert not (tmp / "x").exists()
-
-
-def test_adopted_entry_digest_hit_no_refetch():
-    """收养的条目 digest 命中远端：直接沿用目录，无需重拉 content。"""
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        (tmp / "a").mkdir()
-        (tmp / "a" / "SKILL.md").write_text("c1", encoding="utf-8")
-        (tmp / ".grix-sync.json").write_text(
-            json.dumps({"skills": {"a": {"id": "10", "version": "1", "digest": "d1", "dir": "a"}}}),
-            encoding="utf-8",
-        )
-        fetch = make_fetch(
-            [{"id": "10", "name": "a", "version": "1", "digest": "d1"}], {"10": "c1"}
-        )
-
-        async def scenario():
-            s = SkillSyncer(
-                [(ENDPOINT, "k9")], skills_dir=tmp, fetch_json=fetch,
-                manifest_file=".grix-sync-9.json",
-            )
-            await s.start()
-            s.stop()
-
-        asyncio.run(scenario())
-        assert not (tmp / ".grix-sync.json").exists()
-        m9 = json.loads((tmp / ".grix-sync-9.json").read_text(encoding="utf-8"))
-        assert m9["skills"]["a"]["digest"] == "d1"
-        # 只拉了清单，没有拉 content。
-        assert fetch.calls and all("/content" not in u for u in fetch.calls)
-        assert (tmp / "a" / "SKILL.md").read_text(encoding="utf-8") == "c1"
-
-
-def test_adoption_merge_keeps_own_entry_and_bounds_foreign_cost():
-    """本 owner 已有台账时合并收养：旧条目只补缺不覆盖新数据；误收他 owner
-    条目的代价有界——摘条目时其目录仍受他 owner 台账引用保护，不会被误删。
-    """
-    with tempfile.TemporaryDirectory() as d:
-        tmp = Path(d)
-        (tmp / "m").mkdir()
-        (tmp / "m" / "SKILL.md").write_text("mine", encoding="utf-8")
-        (tmp / "y").mkdir()
-        (tmp / "y" / "SKILL.md").write_text("theirs", encoding="utf-8")
-        # 旧台账：含与本 owner 同名但 digest 陈旧的条目，以及他 owner 的条目。
-        (tmp / ".grix-sync.json").write_text(
-            json.dumps({"skills": {
-                "mine": {"id": "1", "version": "0", "digest": "stale", "dir": "m"},
-                "yours": {"id": "2", "version": "1", "digest": "d2", "dir": "y"},
-            }}),
-            encoding="utf-8",
-        )
-        # 本 owner（9）的新台账已有 mine 的最新条目。
-        (tmp / ".grix-sync-9.json").write_text(
-            json.dumps({"skills": {
-                "mine": {"id": "1", "version": "1", "digest": "d1", "dir": "m"},
-            }}),
-            encoding="utf-8",
-        )
-        # 他 owner（2）的台账仍引用目录 y。
-        (tmp / ".grix-sync-2.json").write_text(
-            json.dumps({"skills": {
-                "theirs": {"id": "20", "version": "1", "digest": "d2", "dir": "y"},
-            }}),
-            encoding="utf-8",
-        )
-        # owner 9 远端只有 mine。
-        fetch = make_fetch(
-            [{"id": "1", "name": "mine", "version": "1", "digest": "d1"}], {"1": "mine"}
-        )
-
-        async def scenario():
-            s = SkillSyncer(
-                [(ENDPOINT, "k9")], skills_dir=tmp, fetch_json=fetch,
-                manifest_file=".grix-sync-9.json",
-            )
-            await s.start()
-            s.stop()
-
-        asyncio.run(scenario())
-        assert not (tmp / ".grix-sync.json").exists()
-        m9 = json.loads((tmp / ".grix-sync-9.json").read_text(encoding="utf-8"))
-        # 同名条目保留新台账数据（旧台账 digest 未覆盖）；误收条目已摘除。
-        assert m9["skills"]["mine"]["digest"] == "d1"
-        assert "yours" not in m9["skills"]
-        # 目录 y 仍被他 owner 台账引用 → 只摘条目不删目录。
-        assert (tmp / "y" / "SKILL.md").read_text(encoding="utf-8") == "theirs"
+    asyncio.run(scenario())
+    assert legacy.exists()
+    assert (tmp_path / "old" / "SKILL.md").read_text() == "old"
 
 
 def test_write_manifest_atomic_via_tmp_and_rename():
@@ -679,8 +563,43 @@ def test_write_manifest_atomic_via_tmp_and_rename():
         assert replace_spy.called
         src, dst = replace_spy.call_args[0]
         # 临时文件与正式台账同目录；临时名不以 .json 结尾，不会被扫描命中。
-        assert str(src).endswith(".grix-sync.json.tmp")
+        assert Path(src).parent == tmp and str(src).endswith(".tmp")
         assert str(dst).endswith(".grix-sync.json")
         assert [p.name for p in tmp.glob(".grix-sync*")] == [".grix-sync.json"]
         written = json.loads((tmp / ".grix-sync.json").read_text(encoding="utf-8"))
         assert written["skills"]["a"]["digest"] == "d"
+
+
+def test_incomplete_snapshot_does_not_remove_and_repairs_missing_file(tmp_path):
+    item = {"id": "1", "name": "demo", "version": "1", "digest": sha("remote")}
+    syncer = new_syncer(tmp_path, make_fetch([item], {"1": "remote"}))
+    asyncio.run(syncer.sync_once())
+    file = tmp_path / "demo" / "SKILL.md"
+
+    async def incomplete(url, key):
+        return {"code": 0, "data": {}}
+
+    asyncio.run(new_syncer(tmp_path, incomplete).sync_once())
+    assert file.read_text() == "remote"
+    file.unlink()
+    asyncio.run(syncer.sync_once())
+    assert file.read_text() == "remote"
+    file.write_text("changed")
+    asyncio.run(new_syncer(tmp_path, make_fetch([], {})).sync_once())
+    assert file.read_text() == "changed"
+
+
+def test_download_must_match_digest_and_preserve_untracked_copy(tmp_path):
+    item = {"id": "1", "name": "demo", "version": "1", "digest": sha("remote")}
+
+    async def changed(url, key):
+        data = {"content": "wrong"} if url.endswith("/content") else {"items": [item]}
+        return {"code": 0, "data": data}
+
+    asyncio.run(new_syncer(tmp_path, changed).sync_once())
+    file = tmp_path / "demo" / "SKILL.md"
+    assert not file.exists()
+    file.parent.mkdir()
+    file.write_text("mine")
+    asyncio.run(new_syncer(tmp_path, make_fetch([item], {"1": "remote"})).sync_once())
+    assert file.read_text() == "mine"
