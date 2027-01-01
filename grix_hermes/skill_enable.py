@@ -78,6 +78,9 @@ def compute_enable_scope(
             try:
                 real = target_path.resolve(strict=True)
             except Exception:
+                if (source_dir and not _is_linked_to_source(target_path, source_dir)
+                        and not _retired(target_path, source_dir.parent, name)):
+                    return "conflict"
                 return "broken"
             if (real / MANAGED_MARKER).exists():
                 return "blocked"

@@ -323,3 +323,15 @@ def test_profile_scans_and_exec_use_same_owner(tmp_path, monkeypatch):
     assert "demo [global]" in handle_skills_command(owner_dir=lib)
     assert "demo [global]" not in handle_skills_command()
     assert list_library_skills(skills_dir=lib)[0]["enable_scopes"]["global"] == "link"
+
+
+def test_foreign_dangling_link_is_not_a_repairable_skill(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    _write_lib(lib, "demo")
+    target = tmp_path / ".hermes" / "skills" / "demo"
+    target.parent.mkdir(parents=True)
+    target.symlink_to(tmp_path / "unrelated")
+    view = list_library_skills(home=tmp_path, skills_dir=lib)
+    assert view[0]["enable_scopes"]["global"] == "conflict"
+    assert target.is_symlink()
